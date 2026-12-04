@@ -215,3 +215,31 @@ PokéAPI+1
 
 
 Your original assignment requirements are still met, and the additional `quiz_questions` field gives you another meaningful state field to demonstrate to your instructor.
+
+from drafter import * from dataclasses import dataclass import requests import random set_website_title("Pokemon academy") set_site_information( author="Owen Stephan", description="allows you to test your pokemon knowledge and search a pokedex", sources="Thanks to the Drafter d
+
+PASTED
+
+can you give me a new full version of this code with the following changes 1. change the submit wekness answer function so if the type given in the question is Stellar the correct answer is "none" instead of giving an error 2. change the pokedex feature so that when you search it will give you auto fill options for pokemon with similar spellings to what you entered 3. change how the code gets the weakness for the pokemon in the pokedex feature so that for dual type pokemon it doesnt include all the weaknesses for both individual types but only the weakesses for that pokemon specifically
+
+Show more
+
+I've written the full updated version as pokemon_academy.py. I haven't run it, so test it once on your end. Here is what changed for each request.
+
+1. Stellar in the weakness quiz. submit_weakness_answer now sets the correct answer to ["none"] when the type is stellar, so the "Could not retrieve weakness information" error no longer appears. The quiz text now tells players to answer "none" when nothing is super effective.
+
+2. Autofill suggestions in the Pokedex. Drafter has no live typing-as-you-go autocomplete, so I built it as clickable suggestions:
+
+The Pokedex page has a new Show Suggestions button. It lists Pokemon whose names start with, contain, or are spelled like what you typed, and clicking a name searches for it.
+If a search finds no match (for example "pikacu"), the "Pokemon Not Found" page now shows a "Did you mean...?" list of buttons.
+The full Pokemon name list is now cached, so the suggestions and the quiz don't re-download it every time.
+
+3. Weaknesses for dual types. get_weaknesses now multiplies the damage from each attacking type across both of the Pokemon's types:
+
+A weakness cancelled by the other type's resistance is dropped. For example, Fire is 2x against Grass but 0.5x against Water, so Fire is not a weakness of Grass/Water.
+Immunities remove a weakness, such as Ground against Flying.
+A type that is super effective against both types is listed with "(x4)".
+
+I also removed the duplicate set_website_title("Your Drafter Website") and hide_debug_information() lines. The extra title call was overriding "Pokemon academy".
+
+The suggestion buttons pass the Pokemon name to the search route with Drafter's Argument class, using Button(text, route, [Argument("pokemon_name", name)]). If your version of Drafter complains about that, tell me the error and I'll switch it to a different approach.
