@@ -2,6 +2,7 @@ from drafter import *
 from dataclasses import dataclass
 import requests
 import random
+import difflib
 
 set_website_title("Pokemon academy")
 set_site_information(
@@ -14,15 +15,23 @@ set_site_information(
 hide_debug_information()
 set_website_framed(False)
 
-hide_debug_information()
-set_website_title("Your Drafter Website")
-set_website_framed(False)
-
 # --------------------------------------------------
 # CONSTANTS
 # --------------------------------------------------
 
 POKE_API = "https://pokeapi.co/api/v2/"
+
+ALL_TYPES = [
+    "normal", "fire", "water", "electric",
+    "grass", "ice", "fighting", "poison",
+    "ground", "flying", "psychic", "bug",
+    "rock", "ghost", "dragon", "dark",
+    "steel", "fairy"
+]
+
+# Cache of every Pokemon name so the API is only asked once
+# for the full list (used by the quiz AND the autofill feature).
+POKEMON_NAME_CACHE = []
 
 
 def get_all_pokemon_names():
@@ -30,9 +39,14 @@ def get_all_pokemon_names():
     Gets the names of all Pokemon available through
     the PokéAPI Pokemon endpoint.
 
-    The limit parameter requests a large page so the
-    quiz can choose from the full available database.
+    The result is cached, so later calls (quiz questions,
+    autofill suggestions) do not need to hit the API again.
     """
+
+    global POKEMON_NAME_CACHE
+
+    if len(POKEMON_NAME_CACHE) > 0:
+        return POKEMON_NAME_CACHE
 
     try:
         response = requests.get(
@@ -43,10 +57,12 @@ def get_all_pokemon_names():
         if response.status_code == 200:
             data = response.json()
 
-            return [
+            POKEMON_NAME_CACHE = [
                 pokemon["name"]
                 for pokemon in data["results"]
             ]
+
+            return POKEMON_NAME_CACHE
 
         return []
 
@@ -111,13 +127,45 @@ def get_type_weaknesses(type_name):
         return []
 
 
-ALL_TYPES = [
-    "normal", "fire", "water", "electric",
-    "grass", "ice", "fighting", "poison",
-    "ground", "flying", "psychic", "bug",
-    "rock", "ghost", "dragon", "dark",
-    "steel", "fairy"
-]
+def get_similar_names(search_text, limit=8):
+    """
+    Returns Pokemon names that look similar to the text
+    the visitor typed. This powers the autofill options.
+
+    Matches are gathered in order of how good they are:
+      1. names that START with the typed text
+      2. names that CONTAIN the typed text
+      3. names with a similar spelling (difflib)
+    """
+
+    search_text = search_text.lower().strip()
+
+    if search_text == "":
+        return []
+
+    all_names = get_all_pokemon_names()
+
+    starts_with = sorted([
+        name for name in all_names
+        if name.startswith(search_text)
+    ])
+
+    contains = sorted([
+        name for name in all_names
+        if search_text in name and name not in starts_with
+    ])
+
+    close = difflib.get_close_matches(
+        search_text, all_names, n=limit, cutoff=0.6
+    )
+
+    suggestions = []
+
+    for name in starts_with + contains + close:
+        if name not in suggestions:
+            suggestions.append(name)
+
+    return suggestions[:limit]
 
 
 # --------------------------------------------------
@@ -147,7 +195,6 @@ class State:
     quiz_feedback: str
     trainer_note: str
     quiz_questions: list
-
 
 
 # --------------------------------------------------
@@ -247,16 +294,23 @@ def get_weaknesses(pokemon_data):
     """
     Retrieves the weaknesses of a Pokemon.
 
-    Each Pokemon can have one or two types.
-    This function checks both types against
-    the official PokeAPI damage relationships.
+    For a dual-type Pokemon, the two types interact:
+      - a type that is super effective against one type but
+        resisted by the other cancels out (2 x 0.5 = 1)
+      - a type that is super effective against both types
+        becomes a 4x weakness (2 x 2 = 4)
+      - an immunity (0x) on either type removes the weakness
 
-    A type is included if it deals super-effective
-    damage against at least one of the Pokemon's
-    types.
+    So every attacking type starts with a damage multiplier
+    of 1. Each of the Pokemon's types then multiplies it by
+    2, 0.5, or 0. Only attackers with a final multiplier
+    above 1 are weaknesses of the Pokemon.
     """
 
-    weaknesses = []
+    multipliers = {}
+
+    for type_name in ALL_TYPES:
+        multipliers[type_name] = 1.0
 
     try:
         for pokemon_type in pokemon_data["types"]:
@@ -271,18 +325,30 @@ def get_weaknesses(pokemon_data):
             if response.status_code != 200:
                 continue
 
-            type_data = response.json()
+            relations = response.json()["damage_relations"]
 
-            for weakness in type_data["damage_relations"][
-                "double_damage_from"
-            ]:
+            for attacker in relations["double_damage_from"]:
+                if attacker["name"] in multipliers:
+                    multipliers[attacker["name"]] *= 2
 
-                weakness_name = weakness["name"]
+            for attacker in relations["half_damage_from"]:
+                if attacker["name"] in multipliers:
+                    multipliers[attacker["name"]] *= 0.5
 
-                if weakness_name not in weaknesses:
-                    weaknesses.append(weakness_name)
+            for attacker in relations["no_damage_from"]:
+                if attacker["name"] in multipliers:
+                    multipliers[attacker["name"]] *= 0
 
-        return sorted(weaknesses)
+        weaknesses = []
+
+        for attacker in sorted(multipliers):
+            if multipliers[attacker] > 1:
+                if multipliers[attacker] >= 4:
+                    weaknesses.append(attacker + " (x4)")
+                else:
+                    weaknesses.append(attacker)
+
+        return weaknesses
 
     except (requests.exceptions.RequestException, KeyError, TypeError):
         return []
@@ -340,14 +406,75 @@ def pokedex(state: State) -> Page:
         Header("Pokedex"),
         "Search for any Pokemon by its name.",
         "Examples: Pikachu, Charizard, Eevee, Mewtwo",
+        "Not sure of the spelling? Type part of the name and "
+        "press 'Show Suggestions' to see Pokemon with similar names.",
         HorizontalRule(),
 
         "Pokemon Name:",
         TextBox("pokemon_name", state.last_search),
 
         Button("Search Pokemon", "pokemon_search"),
+        Button("Show Suggestions", "pokemon_suggest"),
 
         Button("Back Home", "index")
+    ])
+
+
+# --------------------------------------------------
+# AUTOFILL / SUGGESTIONS ROUTE
+# --------------------------------------------------
+
+def suggestion_buttons(suggestions):
+    """
+    Builds one button per suggested Pokemon name.
+    Clicking a button searches for that Pokemon directly,
+    because the name is passed to pokemon_search as an
+    Argument.
+    """
+
+    return [
+        Button(
+            name.capitalize(),
+            "pokemon_search",
+            [Argument("pokemon_name", name)]
+        )
+        for name in suggestions
+    ]
+
+
+@route
+def pokemon_suggest(state: State, pokemon_name: str) -> Page:
+
+    pokemon_name = pokemon_name.lower().strip()
+
+    state.last_search = pokemon_name
+
+    if pokemon_name == "":
+        return Page(state, [
+            Header("Suggestions"),
+            "Type at least a few letters first.",
+            Button("Back to Pokedex", "pokedex"),
+            Button("Home", "index")
+        ])
+
+    suggestions = get_similar_names(pokemon_name)
+
+    if len(suggestions) == 0:
+        return Page(state, [
+            Header("No Suggestions Found"),
+            "No Pokemon names look similar to '" + pokemon_name + "'.",
+            Button("Try Again", "pokedex"),
+            Button("Home", "index")
+        ])
+
+    return Page(state, [
+        Header("Did you mean...?"),
+        "Pokemon with names similar to '" + pokemon_name + "':",
+        "Click a name to search for that Pokemon."
+    ] + suggestion_buttons(suggestions) + [
+        HorizontalRule(),
+        Button("Back to Pokedex", "pokedex"),
+        Button("Home", "index")
     ])
 
 
@@ -376,15 +503,28 @@ def pokemon_search(state: State, pokemon_name: str) -> Page:
     pokemon = get_pokemon(pokemon_name)
 
     # Check whether the Pokemon exists.
+    # If it does not, offer similarly spelled Pokemon.
     if pokemon is None:
         state.last_result = "Pokemon not found. Check your spelling."
 
-        return Page(state, [
+        suggestions = get_similar_names(pokemon_name)
+
+        content = [
             Header("Pokemon Not Found"),
-            state.last_result,
+            state.last_result
+        ]
+
+        if len(suggestions) > 0:
+            content.append("Did you mean one of these?")
+            content.extend(suggestion_buttons(suggestions))
+
+        content.extend([
+            HorizontalRule(),
             Button("Try Again", "pokedex"),
             Button("Home", "index")
         ])
+
+        return Page(state, content)
 
     # Get the Pokemon's types.
     types = [
@@ -394,7 +534,7 @@ def pokemon_search(state: State, pokemon_name: str) -> Page:
 
     type_text = " / ".join(types)
 
-    # Get weaknesses.
+    # Get weaknesses (calculated for this exact type combination).
     weaknesses = get_weaknesses(pokemon)
 
     weakness_text = ", ".join(weaknesses)
@@ -473,7 +613,7 @@ def pokemon_search(state: State, pokemon_name: str) -> Page:
 def quiz_menu(state: State) -> Page:
 
     state.quiz_kind = ""
-    
+
     return Page(state, [
         Header("Pokemon Quiz Center"),
 
@@ -495,6 +635,7 @@ def quiz_menu(state: State) -> Page:
         "You will be given a Pokemon type.",
         "Your job is to list ALL types that are "
         "super effective against it.",
+        "If no type is super effective against it, answer 'none'.",
 
         Button("Start Type Weakness Quiz", "quiz_weakness"),
 
@@ -653,7 +794,8 @@ def quiz_weakness(state: State) -> Page:
         "Which types are super effective against "
         + current_type.capitalize() + "?",
 
-        "Enter ALL the correct types, separated by commas.",
+        "Enter ALL the correct types, separated by commas. "
+        "If there are none, enter 'none'.",
 
         TextBox("answer"),
 
@@ -670,7 +812,13 @@ def submit_weakness_answer(state: State, answer: str) -> Page:
 
     current_type = state.quiz_questions[state.quiz_index]
 
-    correct_answers = get_type_weaknesses(current_type)
+    # The Stellar type has no weaknesses in the API, so the
+    # correct answer is "none" instead of an error.
+    if current_type == "stellar":
+        correct_answers = ["none"]
+
+    else:
+        correct_answers = get_type_weaknesses(current_type)
 
     if len(correct_answers) == 0:
 
@@ -708,6 +856,7 @@ def submit_weakness_answer(state: State, answer: str) -> Page:
         return quiz_results(state)
 
     return quiz_weakness(state)
+
 
 # --------------------------------------------------
 # QUIZ RESULTS PAGE
@@ -803,5 +952,3 @@ start_server(
         quiz_questions=[]
     )
 )
-
-
